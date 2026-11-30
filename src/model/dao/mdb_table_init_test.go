@@ -415,3 +415,48 @@ func setupSeedTableTestDB(t *testing.T, models ...interface{}) *gorm.DB {
 	}
 	return db
 }
+
+func TestSeedIncludesArbitrumUSDT(t *testing.T) {
+	db := setupSeedTableTestDB(t, &mdb.Chain{}, &mdb.ChainToken{})
+	Mdb = db
+
+	seedChains()
+	seedChainTokens()
+
+	var chain mdb.Chain
+	if err := Mdb.Where("network = ?", mdb.NetworkArbitrum).Take(&chain).Error; err != nil {
+		t.Fatalf("load Arbitrum chain seed: %v", err)
+	}
+	if !chain.Enabled || chain.DisplayName != "Arbitrum One" {
+		t.Fatalf("Arbitrum chain seed = %+v", chain)
+	}
+
+	var token mdb.ChainToken
+	if err := Mdb.Where("network = ? AND symbol = ?", mdb.NetworkArbitrum, "USDT").Take(&token).Error; err != nil {
+		t.Fatalf("load Arbitrum USDT seed: %v", err)
+	}
+	if token.ContractAddress != "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9" || token.Decimals != 6 || !token.Enabled {
+		t.Fatalf("Arbitrum USDT seed = %+v", token)
+	}
+}
+
+func TestDefaultRpcNodesIncludesArbitrumPublicNodes(t *testing.T) {
+	want := map[string]bool{
+		mdb.RpcNodeTypeWs + "|" + mdb.RpcNodePurposeGeneral + "|wss://arbitrum-one-rpc.publicnode.com": false,
+		mdb.RpcNodeTypeHttp + "|" + mdb.RpcNodePurposeGeneral + "|https://arb1.arbitrum.io/rpc":        false,
+	}
+	for _, node := range defaultRpcNodes() {
+		if node.Network != mdb.NetworkArbitrum {
+			continue
+		}
+		key := node.Type + "|" + node.Purpose + "|" + node.Url
+		if _, ok := want[key]; ok && node.Enabled {
+			want[key] = true
+		}
+	}
+	for key, found := range want {
+		if !found {
+			t.Fatalf("missing Arbitrum seed rpc node %s", key)
+		}
+	}
+}

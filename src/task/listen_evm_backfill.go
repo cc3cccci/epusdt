@@ -45,6 +45,10 @@ func StartPlasmaBackfillScannerListener() {
 	startEvmBackfillScanner(mdb.NetworkPlasma, "[PLASMA-BACKFILL]", storePlasmaRecipientsFromWallets, isWatchedPlasmaRecipient)
 }
 
+func StartArbitrumBackfillScannerListener() {
+	startEvmBackfillScanner(mdb.NetworkArbitrum, "[ARBITRUM-BACKFILL]", storeArbitrumRecipientsFromWallets, isWatchedArbitrumRecipient)
+}
+
 func startEvmBackfillScanner(network, logPrefix string, storeRecipients evmRecipientStoreFunc, isWatchedRecipient evmRecipientCheckerFunc) {
 	for {
 		if data.IsChainEnabled(network) {

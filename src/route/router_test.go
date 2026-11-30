@@ -1476,6 +1476,45 @@ func TestEpaySubmitPhpTypeSelectorOverridesRequestAndDefaults(t *testing.T) {
 	}
 }
 
+func TestEpaySubmitPhpTypeSelectorSupportsArbitrumUSDT(t *testing.T) {
+	e := setupTestEnv(t)
+
+	dao.Mdb.Clauses(clause.OnConflict{DoNothing: true}).Create(&mdb.Chain{Network: mdb.NetworkArbitrum, DisplayName: "Arbitrum One", Enabled: true})
+	dao.Mdb.Clauses(clause.OnConflict{DoNothing: true}).Create(&mdb.ChainToken{Network: mdb.NetworkArbitrum, Symbol: "USDT", ContractAddress: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", Decimals: 6, Enabled: true})
+	if _, err := data.AddWalletAddressWithNetwork(mdb.NetworkArbitrum, "0xE3b5e4475c65e0047ca1554333f54634b5c62c2E"); err != nil {
+		t.Fatalf("seed arbitrum wallet: %v", err)
+	}
+
+	values := signEpayValues(url.Values{
+		"pid":          {"1"},
+		"name":         {"epay-arbitrum-001"},
+		"type":         {"usdt.arbitrum"},
+		"money":        {"1.00"},
+		"out_trade_no": {"epay-arbitrum-001"},
+		"notify_url":   {"https://93.184.216.34/notify"},
+		"return_url":   {"http://localhost/return"},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/payments/epay/v1/order/create-transaction/submit.php?"+values.Encode(), nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusFound {
+		t.Fatalf("expected 302, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	tradeID := strings.TrimPrefix(rec.Header().Get("Location"), "/pay/checkout-counter/")
+	order, err := data.GetOrderInfoByTradeId(tradeID)
+	if err != nil {
+		t.Fatalf("reload arbitrum selector order: %v", err)
+	}
+	if order.Token != "USDT" || order.Network != mdb.NetworkArbitrum || order.ReceiveAddress != "0xe3b5e4475c65e0047ca1554333f54634b5c62c2e" {
+		t.Fatalf("selector order fields = token %q network %q address %q", order.Token, order.Network, order.ReceiveAddress)
+	}
+	if order.EpayType != "usdt.arbitrum" {
+		t.Fatalf("epay_type = %q, want usdt.arbitrum", order.EpayType)
+	}
+}
+
 func TestEpaySubmitPhpTypeSelectorUsesDefaultCurrencyWhenMissing(t *testing.T) {
 	e := setupTestEnv(t)
 
