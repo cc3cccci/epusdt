@@ -342,3 +342,67 @@ func TestTryProcessEvmERC20TransferSkipsExpiredOrderAfterPaymentWindow(t *testin
 		t.Fatalf("block transaction id = %q, want empty", got.BlockTransactionId)
 	}
 }
+
+func TestTryProcessEvmERC20TransferArbitrumUSDTUsesSixDecimals(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	const (
+		tradeID = "T202612010001"
+		orderID = "ORD202612010001"
+		amount  = 5.01
+	)
+	contract := common.HexToAddress("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9")
+	receiveAddress := common.HexToAddress("0xE3b5e4475c65e0047ca1554333f54634b5c62c2E")
+
+	upsertTaskServiceTestChainToken(t, mdb.ChainToken{
+		Network:         mdb.NetworkArbitrum,
+		Symbol:          "USDT",
+		ContractAddress: contract.Hex(),
+		Decimals:        6,
+		Enabled:         true,
+	})
+
+	order := &mdb.Orders{
+		TradeId:        tradeID,
+		OrderId:        orderID,
+		Amount:         5.01,
+		Currency:       "USD",
+		ActualAmount:   amount,
+		Token:          "USDT",
+		Network:        mdb.NetworkArbitrum,
+		ReceiveAddress: strings.ToLower(receiveAddress.Hex()),
+		Status:         mdb.StatusWaitPay,
+	}
+	if err := dao.Mdb.Create(order).Error; err != nil {
+		t.Fatalf("seed order: %v", err)
+	}
+	if err := data.LockTransaction(mdb.NetworkArbitrum, order.ReceiveAddress, order.Token, order.TradeId, order.ActualAmount, time.Hour); err != nil {
+		t.Fatalf("lock transaction: %v", err)
+	}
+
+	rawValue := big.NewInt(5_010_000) // 5.01 with 6 decimals
+
+	// The same contract/amount reported on another EVM chain must not settle it.
+	TryProcessEvmERC20Transfer(mdb.NetworkBsc, contract, receiveAddress, rawValue, "0xbsc-hash", time.Now().UnixMilli())
+	pending, err := data.GetOrderInfoByTradeId(tradeID)
+	if err != nil {
+		t.Fatalf("load pending order: %v", err)
+	}
+	if pending.Status != mdb.StatusWaitPay {
+		t.Fatalf("order status after BSC transfer = %d, want %d", pending.Status, mdb.StatusWaitPay)
+	}
+
+	TryProcessEvmERC20Transfer(mdb.NetworkArbitrum, contract, receiveAddress, rawValue, "0xarb-hash", time.Now().UnixMilli())
+
+	paid, err := data.GetOrderInfoByTradeId(tradeID)
+	if err != nil {
+		t.Fatalf("load paid order: %v", err)
+	}
+	if paid.Status != mdb.StatusPaySuccess {
+		t.Fatalf("order status = %d, want %d", paid.Status, mdb.StatusPaySuccess)
+	}
+	if paid.BlockTransactionId != "0xarb-hash" {
+		t.Fatalf("block transaction id = %q, want %q", paid.BlockTransactionId, "0xarb-hash")
+	}
+}

@@ -14,6 +14,7 @@ const (
 	NetworkPlasma   = "plasma"
 	NetworkTon      = "ton"
 	NetworkAptos    = "aptos"
+	NetworkArbitrum = "arbitrum"
 )
 
 const (
