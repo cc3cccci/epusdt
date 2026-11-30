@@ -444,7 +444,6 @@ func TestDefaultRpcNodesIncludesArbitrumPublicNodes(t *testing.T) {
 	want := map[string]bool{
 		mdb.RpcNodeTypeWs + "|" + mdb.RpcNodePurposeGeneral + "|wss://arbitrum-one-rpc.publicnode.com": false,
 		mdb.RpcNodeTypeHttp + "|" + mdb.RpcNodePurposeGeneral + "|https://arb1.arbitrum.io/rpc":        false,
-		mdb.RpcNodeTypeHttp + "|" + mdb.RpcNodePurposeManualVerify + "|https://arb1.arbitrum.io/rpc":   false,
 	}
 	for _, node := range defaultRpcNodes() {
 		if node.Network != mdb.NetworkArbitrum {
