@@ -7,6 +7,7 @@ import (
 	"github.com/GMWalletApp/epusdt/model/request"
 	"github.com/GMWalletApp/epusdt/model/response"
 	"github.com/GMWalletApp/epusdt/model/service"
+	"github.com/GMWalletApp/epusdt/task"
 	"github.com/GMWalletApp/epusdt/util/constant"
 	"github.com/labstack/echo/v4"
 )
@@ -71,6 +72,7 @@ func (c *BaseCommController) CheckStatus(ctx echo.Context) (err error) {
 	if err != nil {
 		return c.FailJson(ctx, err)
 	}
+	task.NoteTronCheckoutHeartbeat(order.TradeId, order.Network, order.Status)
 	resp := response.CheckStatusResponse{
 		TradeId: order.TradeId,
 		Status:  order.Status,
