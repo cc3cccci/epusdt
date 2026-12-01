@@ -353,6 +353,7 @@ type Scanner struct {
 	nodeID    uint64
 	nodeLabel string
 	lastBlock int64
+	scanning  bool
 	// 统计
 	totalBlocks   int64
 	totalTRC20Txs int64
@@ -369,15 +370,10 @@ func (s *Scanner) Init() error {
 		return fmt.Errorf("resolve tron node: %w", err)
 	}
 	s.useRpcNode(node)
+	s.scanning = false
+	s.lastBlock = 0
 
-	log.Sugar.Infof("[TRON-BLOCK] using RPC node %s", s.nodeLabel)
-	block, err := GetNowBlock(s.baseURL, s.apiKey)
-	if err != nil {
-		s.recordRpcFailure("initial get latest block")
-		return fmt.Errorf("获取初始块失败: %w", err)
-	}
-	s.lastBlock = block.BlockHeader.RawData.Number
-	log.Sugar.Infof("[TRON-BLOCK] start block=%d", s.lastBlock)
+	log.Sugar.Infof("[TRON-BLOCK] using RPC node %s (on-demand)", s.nodeLabel)
 	return nil
 }
 
@@ -389,7 +385,7 @@ func (s *Scanner) useRpcNode(node *mdb.RpcNode) {
 }
 
 func (s *Scanner) Run() {
-	log.Sugar.Info("[TRON-BLOCK] start scanning (TRC20 + TRX)")
+	log.Sugar.Info("[TRON-BLOCK] start on-demand scanning (TRC20 + TRX)")
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
 
@@ -407,6 +403,20 @@ func (s *Scanner) Run() {
 }
 
 func (s *Scanner) poll() {
+	orders, err := syncArmedWaitingTronOrders()
+	if err != nil {
+		log.Sugar.Warnf("[TRON-BLOCK] list armed TRON orders: %v", err)
+		return
+	}
+	if len(orders) == 0 {
+		if s.scanning {
+			log.Sugar.Infof("[TRON-BLOCK] no waiting TRON orders, idle")
+		}
+		s.scanning = false
+		s.lastBlock = 0
+		return
+	}
+
 	latest, err := GetNowBlock(s.baseURL, s.apiKey)
 	if err != nil {
 		log.Sugar.Warnf("[TRON-BLOCK] get latest block: %v", err)
@@ -414,6 +424,19 @@ func (s *Scanner) poll() {
 		return
 	}
 	latestNum := latest.BlockHeader.RawData.Number
+	if !s.scanning {
+		earliest := orders[0].CreatedAt.StdTime()
+		for _, order := range orders[1:] {
+			created := order.CreatedAt.StdTime()
+			if created.Before(earliest) {
+				earliest = created
+			}
+		}
+		start := tronResumeStartBlock(latestNum, earliest, tronScanNow())
+		s.lastBlock = start - 1
+		s.scanning = true
+		log.Sugar.Infof("[TRON-BLOCK] resume scan from block=%d latest=%d earliest_order=%s", start, latestNum, earliest.UTC().Format(time.RFC3339))
+	}
 	if latestNum <= s.lastBlock {
 		data.RecordRpcNodeSuccess(s.nodeID)
 		return
