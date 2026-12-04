@@ -1,6 +1,6 @@
 APP := epusdt
 TARGET_DIR := bin
-BUILD_TAG ?= 0.0.0-dev
+BUILD_TAG ?= 2.0.0-cc3-tron-pending-scan
 VERSION_PKG := github.com/GMWalletApp/epusdt/config
 LDFLAGS := -s -w -X $(VERSION_PKG).BuildVersion=$(BUILD_TAG)
 

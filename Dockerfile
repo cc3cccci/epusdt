@@ -8,7 +8,7 @@ WORKDIR /app
 COPY . /app
 
 WORKDIR /app/src
-ARG BUILD_VERSION=0.0.0-dev
+ARG BUILD_VERSION=2.0.0-cc3-tron-pending-scan
 RUN go mod download
 RUN go build -trimpath -ldflags="-s -w -X github.com/GMWalletApp/epusdt/config.BuildVersion=${BUILD_VERSION}" -o /app/epusdt .
 

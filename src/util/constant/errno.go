@@ -50,7 +50,16 @@ var Errno = map[int]string{
 	10044: "invalid order redirect url",
 	10045: "order api key unavailable",
 	10046: "failed to build epay return signature",
+	10047: "order already closed or expired",
+	10048: "order already paid",
 }
+
+const (
+	// OrderAlreadyClosedCode is a success-class body code. Close order returns
+	// it with HTTP 200 when the order is already expired or closed.
+	OrderAlreadyClosedCode = 10047
+	OrderAlreadyPaidCode   = 10048
+)
 
 var (
 	SystemErr                  = Err(400)
@@ -100,6 +109,7 @@ var (
 	OrderRedirectURLErr        = Err(10044)
 	OrderApiKeyUnavailableErr  = Err(10045)
 	EPayReturnSignatureErr     = Err(10046)
+	OrderAlreadyPaid           = Err(OrderAlreadyPaidCode)
 )
 
 type RspError struct {

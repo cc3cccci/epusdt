@@ -9,6 +9,7 @@
 | 场景 | 方法 | 路径 | 是否需要签名 |
 | --- | --- | --- | --- |
 | 创建 GMPay 交易 | POST | `/payments/gmpay/v1/order/create-transaction` | 是 |
+| 关闭 GMPay 订单 | POST | `/payments/gmpay/v1/order/close` | 是 |
 | 获取公开支付配置 | GET | `/payments/gmpay/v1/config` | 否 |
 | 收银台页面 | GET | `/pay/checkout-counter/{trade_id}` | 否 |
 | 收银台初始化数据 | GET | `/pay/checkout-counter-resp/{trade_id}` | 否 |
@@ -346,9 +347,133 @@ function epaySign(array $params, string $secretKey): string
 
 前端看到 `status=4` 时，应展示选择网络和币种/支付通道的界面，并在用户选择后调用 `/pay/switch-network`。选择链上支付成功后，该父订单会变为 `status=1`，`actual_amount`、`token`、`network`、`receive_address` 会被补全，但 `is_selected` 保持 `false`，由后续同目标选择流程标记为已选中。选择 OkPay 成功后，接口返回同一个父订单 `trade_id` 和第三方 `payment_url`；父订单会变为 `status=1`、`is_selected=false`、`pay_provider=okpay`、`network=okpay`、`receive_address=OKPAY`。
 
+## 关闭订单
+
+`POST /payments/gmpay/v1/order/close`
+
+给商户在付款完成前主动关掉一笔订单。鉴权与 `POST /payments/gmpay/v1/order/create-transaction` 相同：用已有 `pid` 查出 `secret_key`，对非空参数做 HMAC-SHA256。不新增凭证。IP 白名单规则也相同。支持 `application/json` 和 `application/x-www-form-urlencoded`。
+
+关闭状态为 `1`（等待支付）或 `4`（等待选择）的订单时，订单变为状态 `5`（商户关闭），并立即按 `trade_id` 释放 `network + address + token + amount` 锁。状态 `5` 不会再变成已支付。自然过期仍是状态 `3`；状态 `3` 仍可能按原有规则在支付窗口内入账，商户主动关闭不是过期。
+
+本接口只关闭请求指明的这一笔。若该订单下面还有别的待支付子订单，那些子订单会继续占锁；其中的 TRON 待支付订单会让 TRON 扫描继续，需要分别关闭。
+
+### 请求参数
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `pid` | string | 是 | 商户 PID，用于查找 API Key，并参与签名。 |
+| `trade_id` | string | 与 `order_id` 至少填一个 | Epusdt 交易号，主键。传了 `trade_id` 时按它查找，不会在找不到时改用 `order_id`。 |
+| `order_id` | string | 与 `trade_id` 至少填一个 | 商户订单号。仅在不传 `trade_id` 时作为查找键。 |
+| `signature` | string | 是 | 64 位小写十六进制 HMAC-SHA256。不参与签名。 |
+
+两个号都传时必须指向同一笔订单，否则返回 `10009`，订单不变。两个都不传返回 `10009`。空字符串不参与签名，也不算作已传该字段。
+
+### 签名
+
+与创建订单相同：
+
+1. 去掉 `signature`。
+2. 去掉空字符串和 `null`。
+3. 剩下的参数名按 ASCII 升序排列。
+4. 拼成 `key=value`，用 `&` 连接。
+5. 用该 `pid` 的 `secret_key` 做 HMAC-SHA256，输出小写十六进制。
+
+以下示例的 `secret_key` 为 `epusdt_secret_key`，只用于演示。
+
+只传 `trade_id` 时，待签名字符串是：
+
+```text
+pid=1000&trade_id=20260523171652123456001
+```
+
+```text
+signature=76db257cd2a389f7ed4dc7d0ad76b16c9cbd399060598478b9529f84d6cdeb09
+```
+
+`trade_id` 和 `order_id` 都传时，待签名字符串是：
+
+```text
+order_id=ORD202605230001&pid=1000&trade_id=20260523171652123456001
+```
+
+```text
+signature=153d787d8d01ec5da266b0f59c0eae7bd96fbd98d269333b062d3063a389923b
+```
+
+请求示例：
+
+```json
+{
+  "pid": "1000",
+  "trade_id": "20260523171652123456001",
+  "order_id": "ORD202605230001",
+  "signature": "153d787d8d01ec5da266b0f59c0eae7bd96fbd98d269333b062d3063a389923b"
+}
+```
+
+### 响应
+
+| 结果 | HTTP | `status_code` | `message` | `data` |
+| --- | --- | --- | --- | --- |
+| 本次成功关闭 | 200 | `200` | `success` | `result=closed`，`status=5` |
+| 已经过期或已经关闭 | 200 | `10047` | `order already closed or expired` | `result=already_closed`，`status` 为当前的 `3` 或 `5`。订单行不变。若这笔 `trade_id` 上还留着锁，会再释放一次 |
+| 已经支付 | 400 | `10048` | `order already paid` | `null`。订单和锁都不变 |
+| 不存在，或属于别的 API Key | 400 | `10008` | `order does not exist` | `null`。这两种情况返回相同，不暴露订单是否存在 |
+| 两个号都不传，或两个号不是同一笔 | 400 | `10009` | `failed to parse request params` | `null`。订单不变 |
+| 签名或 PID 校验失败 | 401 | `401` | `signature verification failed` | `null` |
+
+`10047` 是成功类结果：HTTP 是 200，和首次关闭用不同的 `status_code` 区分。商户应把 HTTP 200 的 `200` 和 `10047` 都当成“订单已经不在待支付”，不要重试成失败。
+
+本次关闭的响应示例：
+
+```json
+{
+  "status_code": 200,
+  "message": "success",
+  "data": {
+    "trade_id": "20260523171652123456001",
+    "order_id": "ORD202605230001",
+    "status": 5,
+    "result": "closed"
+  },
+  "request_id": "b1344d70-ff19-4543-b601-37abfb3b3686"
+}
+```
+
+已经关闭或已经过期的响应示例：
+
+```json
+{
+  "status_code": 10047,
+  "message": "order already closed or expired",
+  "data": {
+    "trade_id": "20260523171652123456001",
+    "order_id": "ORD202605230001",
+    "status": 5,
+    "result": "already_closed"
+  },
+  "request_id": "b1344d70-ff19-4543-b601-37abfb3b3686"
+}
+```
+
+已经支付的响应示例：
+
+```json
+{
+  "status_code": 10048,
+  "message": "order already paid",
+  "data": null,
+  "request_id": "b1344d70-ff19-4543-b601-37abfb3b3686"
+}
+```
+
+若关单状态已经写成 `5`，但释放锁时数据库报错，接口返回 HTTP 400、`status_code` 400。订单已是关闭状态，再次调用会走 `10047` 并重试释放这把锁。
+
 ## 查询支付状态
 
 `GET /pay/check-status/{trade_id}`
+
+该接口只返回当前状态，不会启动链上扫描。TRON 扫描由服务端根据是否存在状态为 `1` 的 TRON 订单自行开始和停止。
 
 ### 成功响应示例
 
@@ -372,6 +497,7 @@ function epaySign(array $params, string $secretKey): string
 | `2` | 支付成功 |
 | `3` | 已过期 |
 | `4` | 等待选择支付网络/币种 |
+| `5` | 商户关闭。终态，不会再变为已支付 |
 
 ## 切换支付网络/通道
 
@@ -586,3 +712,5 @@ Epusdt 会按配置的 OkPay shop token 验证 OkPay 签名，成功后将对应
 | `10017` | 400 | 支付服务商未启用 |
 | `10018` | 400 | 支付服务商配置不完整 |
 | `10019` | 400 | 支付服务商不支持该币种或网络 |
+| `10047` | 200 | 关闭订单时，订单已经过期或已经关闭。HTTP 仍为 200，订单行不变 |
+| `10048` | 400 | 关闭订单时，订单已经支付，订单不变 |

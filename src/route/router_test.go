@@ -3175,3 +3175,287 @@ func TestSwitchNetwork_OkPayIntegration(t *testing.T) {
 	}
 	t.Logf("OkPay payment_url=%s", paymentURL)
 }
+
+func createGmpayTronOrder(t *testing.T, e *echo.Echo, orderID string) mdb.Orders {
+	t.Helper()
+	body := signBody(map[string]interface{}{
+		"order_id":   orderID,
+		"amount":     1.00,
+		"token":      "usdt",
+		"currency":   "cny",
+		"network":    "tron",
+		"notify_url": "https://93.184.216.34/notify",
+	})
+	rec := doPost(e, "/payments/gmpay/v1/order/create-transaction", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create order %s: %d %s", orderID, rec.Code, rec.Body.String())
+	}
+	resp := parseResp(t, rec)
+	dataMap, _ := resp["data"].(map[string]interface{})
+	tradeID, _ := dataMap["trade_id"].(string)
+	var order mdb.Orders
+	if err := dao.Mdb.Where("trade_id = ?", tradeID).First(&order).Error; err != nil {
+		t.Fatalf("load order %s: %v", orderID, err)
+	}
+	return order
+}
+
+func postCloseOrder(e *echo.Echo, fields map[string]interface{}) *httptest.ResponseRecorder {
+	return doPost(e, "/payments/gmpay/v1/order/close", signBody(fields))
+}
+
+func TestMerchantCloseOrder(t *testing.T) {
+	e := setupTestEnv(t)
+
+	t.Run("fresh close by trade_id releases lock", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-fresh-1")
+		rec := postCloseOrder(e, map[string]interface{}{
+			"trade_id": order.TradeId,
+			"order_id": order.OrderId,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != http.StatusOK {
+			t.Fatalf("status_code = %d, want 200", got)
+		}
+		dataMap, _ := resp["data"].(map[string]interface{})
+		if dataMap["result"] != responseCloseClosed {
+			t.Fatalf("result = %v, want closed", dataMap["result"])
+		}
+		if got := int(dataMap["status"].(float64)); got != mdb.StatusClosed {
+			t.Fatalf("data.status = %d, want %d", got, mdb.StatusClosed)
+		}
+		assertLockTradeID(t, order, "")
+
+		again := postCloseOrder(e, map[string]interface{}{"trade_id": order.TradeId})
+		if again.Code != http.StatusOK {
+			t.Fatalf("second close status = %d, body %s", again.Code, again.Body.String())
+		}
+		againResp := parseResp(t, again)
+		if got := int(againResp["status_code"].(float64)); got != constant.OrderAlreadyClosedCode {
+			t.Fatalf("second status_code = %d, want %d", got, constant.OrderAlreadyClosedCode)
+		}
+		if againResp["message"] != constant.Errno[constant.OrderAlreadyClosedCode] {
+			t.Fatalf("second message = %v", againResp["message"])
+		}
+		againData, _ := againResp["data"].(map[string]interface{})
+		if againData["result"] != responseCloseAlready {
+			t.Fatalf("second result = %v", againData["result"])
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusClosed {
+			t.Fatalf("status after second close = %d", reloaded.Status)
+		}
+	})
+
+	t.Run("order_id only", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-order-id-1")
+		rec := postCloseOrder(e, map[string]interface{}{"order_id": order.OrderId})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != http.StatusOK {
+			t.Fatalf("status_code = %d, want 200", got)
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusClosed {
+			t.Fatalf("status = %d, want closed", reloaded.Status)
+		}
+		assertLockTradeID(t, order, "")
+	})
+
+	t.Run("already expired is idempotent", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-expired-1")
+		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", order.TradeId).Update("status", mdb.StatusExpired).Error; err != nil {
+			t.Fatalf("expire: %v", err)
+		}
+		rec := postCloseOrder(e, map[string]interface{}{"trade_id": order.TradeId})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != constant.OrderAlreadyClosedCode {
+			t.Fatalf("status_code = %d, want %d", got, constant.OrderAlreadyClosedCode)
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusExpired {
+			t.Fatalf("status = %d, want expired", reloaded.Status)
+		}
+		assertLockTradeID(t, order, "")
+	})
+
+	t.Run("paid order unchanged", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-paid-1")
+		if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", order.TradeId).Update("status", mdb.StatusPaySuccess).Error; err != nil {
+			t.Fatalf("mark paid: %v", err)
+		}
+		rec := postCloseOrder(e, map[string]interface{}{"trade_id": order.TradeId})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != constant.OrderAlreadyPaidCode {
+			t.Fatalf("status_code = %d, want %d", got, constant.OrderAlreadyPaidCode)
+		}
+		if resp["message"] != constant.Errno[constant.OrderAlreadyPaidCode] {
+			t.Fatalf("message = %v", resp["message"])
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusPaySuccess {
+			t.Fatalf("status = %d, want paid", reloaded.Status)
+		}
+		assertLockTradeID(t, order, order.TradeId)
+	})
+
+	t.Run("unknown trade_id does not fall back to order_id", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-no-fallback-1")
+		rec := postCloseOrder(e, map[string]interface{}{
+			"trade_id": "missing-trade-id",
+			"order_id": order.OrderId,
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 10008 {
+			t.Fatalf("status_code = %d, want 10008", got)
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusWaitPay {
+			t.Fatalf("status = %d, want waiting", reloaded.Status)
+		}
+		assertLockTradeID(t, order, order.TradeId)
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		rec := postCloseOrder(e, map[string]interface{}{"trade_id": "missing-trade"})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 10008 {
+			t.Fatalf("status_code = %d, want 10008", got)
+		}
+	})
+
+	t.Run("other api key", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-other-key-1")
+		other := &mdb.ApiKey{
+			Name:      "other-merchant",
+			Pid:       "other-merchant-pid",
+			SecretKey: "other-merchant-secret",
+			Status:    mdb.ApiKeyStatusEnable,
+		}
+		if err := dao.Mdb.Create(other).Error; err != nil {
+			t.Fatalf("seed other key: %v", err)
+		}
+		body := map[string]interface{}{
+			"pid":      other.Pid,
+			"trade_id": order.TradeId,
+		}
+		sig, err := sign.GetHMACSHA256(body, other.SecretKey)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		body["signature"] = sig
+		rec := doPost(e, "/payments/gmpay/v1/order/close", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 10008 {
+			t.Fatalf("status_code = %d, want 10008", got)
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusWaitPay {
+			t.Fatalf("status = %d, want waiting", reloaded.Status)
+		}
+		assertLockTradeID(t, order, order.TradeId)
+	})
+
+	t.Run("neither id", func(t *testing.T) {
+		rec := postCloseOrder(e, map[string]interface{}{})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 10009 {
+			t.Fatalf("status_code = %d, want 10009", got)
+		}
+	})
+
+	t.Run("mismatched ids", func(t *testing.T) {
+		order := createGmpayTronOrder(t, e, "close-mismatch-1")
+		rec := postCloseOrder(e, map[string]interface{}{
+			"trade_id": order.TradeId,
+			"order_id": "some-other-order",
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 10009 {
+			t.Fatalf("status_code = %d, want 10009", got)
+		}
+		reloaded := reloadOrder(t, order.TradeId)
+		if reloaded.Status != mdb.StatusWaitPay {
+			t.Fatalf("status = %d, want waiting", reloaded.Status)
+		}
+		assertLockTradeID(t, order, order.TradeId)
+	})
+
+	t.Run("bad signature", func(t *testing.T) {
+		e.HTTPErrorHandler = func(err error, ctx echo.Context) {
+			rspErr, ok := err.(*constant.RspError)
+			if !ok {
+				e.DefaultHTTPErrorHandler(err, ctx)
+				return
+			}
+			_ = ctx.JSON(rspErr.HttpStatus(), map[string]interface{}{
+				"status_code": rspErr.Code,
+				"message":     rspErr.Msg,
+			})
+		}
+		body := map[string]interface{}{
+			"pid":       testAPIToken,
+			"trade_id":  "whatever",
+			"signature": "deadbeef",
+		}
+		rec := doPost(e, "/payments/gmpay/v1/order/close", body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("close status = %d, body %s", rec.Code, rec.Body.String())
+		}
+		resp := parseResp(t, rec)
+		if got := int(resp["status_code"].(float64)); got != 401 {
+			t.Fatalf("status_code = %d, want 401", got)
+		}
+	})
+}
+
+const (
+	responseCloseClosed  = "closed"
+	responseCloseAlready = "already_closed"
+)
+
+func reloadOrder(t *testing.T, tradeID string) mdb.Orders {
+	t.Helper()
+	var order mdb.Orders
+	if err := dao.Mdb.Where("trade_id = ?", tradeID).First(&order).Error; err != nil {
+		t.Fatalf("reload %s: %v", tradeID, err)
+	}
+	return order
+}
+
+func assertLockTradeID(t *testing.T, order mdb.Orders, want string) {
+	t.Helper()
+	got, err := data.GetTradeIdByWalletAddressAndAmountAndToken(order.Network, order.ReceiveAddress, order.Token, order.ActualAmount)
+	if err != nil {
+		t.Fatalf("lock lookup: %v", err)
+	}
+	if got != want {
+		t.Fatalf("lock trade_id = %q, want %q", got, want)
+	}
+}

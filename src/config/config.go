@@ -26,7 +26,7 @@ var (
 	TgBotToken         string
 	TgProxy            string
 	TgManage           int64
-	BuildVersion       = "0.0.0-dev"
+	BuildVersion       = "2.0.0-cc3-tron-pending-scan"
 	BuildCommit        = "none"
 	BuildDate          = "unknown"
 	configRootPath     string

@@ -7,7 +7,10 @@ const (
 	// StatusWaitSelect is a placeholder order waiting for the payer to choose
 	// token+network or a hosted provider such as OkPay. It is not payable until
 	// switch-network moves it to StatusWaitPay.
-	StatusWaitSelect  = 4
+	StatusWaitSelect = 4
+	// StatusClosed is the merchant-close terminal state. Payment paths do not
+	// accept it, including the late-payment window that still allows StatusExpired.
+	StatusClosed      = 5
 	CallBackConfirmOk = 1
 	CallBackConfirmNo = 2
 )
@@ -46,8 +49,8 @@ type Orders struct {
 	ReceiveAddress     string  `gorm:"column:receive_address" json:"receive_address" example:"TTestTronAddress001"`
 	Token              string  `gorm:"column:token" json:"token" example:"USDT"`
 	Network            string  `gorm:"column:network" json:"network" example:"tron"`
-	// 订单状态 1=等待支付 2=支付成功 3=已过期 4=等待选择支付网络/币种
-	Status      int    `gorm:"column:status;default:1" json:"status" enums:"1,2,3,4" example:"1"`
+	// 订单状态 1=等待支付 2=支付成功 3=已过期 4=等待选择支付网络/币种 5=商户关闭
+	Status      int    `gorm:"column:status;default:1" json:"status" enums:"1,2,3,4,5" example:"1"`
 	NotifyUrl   string `gorm:"column:notify_url" json:"notify_url" example:"https://example.com/notify"`
 	RedirectUrl string `gorm:"column:redirect_url" json:"redirect_url" example:"https://example.com/success"`
 	Name        string `gorm:"column:name" json:"name" example:"VIP月卡"`
