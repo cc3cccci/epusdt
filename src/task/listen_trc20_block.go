@@ -385,7 +385,7 @@ func (s *Scanner) useRpcNode(node *mdb.RpcNode) {
 }
 
 func (s *Scanner) Run() {
-	log.Sugar.Info("[TRON-BLOCK] start on-demand scanning (TRC20 + TRX)")
+	log.Sugar.Info("[TRON-BLOCK] listener started")
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
 
@@ -403,14 +403,14 @@ func (s *Scanner) Run() {
 }
 
 func (s *Scanner) poll() {
-	orders, err := syncArmedWaitingTronOrders()
+	orders, err := listPendingTronOrders()
 	if err != nil {
-		log.Sugar.Warnf("[TRON-BLOCK] list armed TRON orders: %v", err)
+		log.Sugar.Warnf("[TRON-BLOCK] list pending TRON orders: %v", err)
 		return
 	}
 	if len(orders) == 0 {
 		if s.scanning {
-			log.Sugar.Infof("[TRON-BLOCK] no waiting TRON orders, idle")
+			log.Sugar.Info("[TRON-BLOCK] scan stop, idle")
 		}
 		s.scanning = false
 		s.lastBlock = 0
@@ -435,7 +435,7 @@ func (s *Scanner) poll() {
 		start := tronResumeStartBlock(latestNum, earliest, tronScanNow())
 		s.lastBlock = start - 1
 		s.scanning = true
-		log.Sugar.Infof("[TRON-BLOCK] resume scan from block=%d latest=%d earliest_order=%s", start, latestNum, earliest.UTC().Format(time.RFC3339))
+		log.Sugar.Infof("[TRON-BLOCK] scan start block=%d pending=%d latest=%d", start, len(orders), latestNum)
 	}
 	if latestNum <= s.lastBlock {
 		data.RecordRpcNodeSuccess(s.nodeID)

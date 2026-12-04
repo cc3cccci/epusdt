@@ -8,8 +8,10 @@ import (
 	"github.com/GMWalletApp/epusdt/middleware"
 	"github.com/GMWalletApp/epusdt/model/mdb"
 	"github.com/GMWalletApp/epusdt/model/request"
+	"github.com/GMWalletApp/epusdt/model/response"
 	"github.com/GMWalletApp/epusdt/model/service"
 	"github.com/GMWalletApp/epusdt/util/constant"
+	apphttp "github.com/GMWalletApp/epusdt/util/http"
 	"github.com/GMWalletApp/epusdt/util/log"
 	"github.com/labstack/echo/v4"
 )
@@ -62,6 +64,49 @@ func (c *BaseCommController) CreateTransaction(ctx echo.Context) (err error) {
 		return c.FailJson(ctx, err)
 	}
 	return c.SucJson(ctx, resp)
+}
+
+// CloseOrder closes a pending merchant order.
+// @Summary      Close order
+// @Description  Close a waiting order owned by the calling API key. Status 1 or 4 becomes 5 (closed) and the network+address+token+amount lock is released. A closed order cannot later become paid.
+// @Description  Authentication matches POST /payments/gmpay/v1/order/create-transaction: pid selects the api_keys row, signature is lowercase hex HMAC-SHA256 of the ASCII-sorted non-empty parameters with secret_key as the HMAC key. signature is excluded. No new credential. IP whitelist rules are the same.
+// @Description  Identify the order by trade_id. order_id (merchant order id) is accepted when trade_id is omitted. If both are sent they must refer to the same order. Neither is rejected.
+// @Description  HTTP 200 status_code 200 result=closed: this call closed the order (data.status=5).
+// @Description  HTTP 200 status_code 10047 result=already_closed: order was already expired (status 3) or closed (status 5). The order row is unchanged. A leftover lock for this trade_id is released.
+// @Description  HTTP 400 status_code 10048: order is already paid. The order is unchanged.
+// @Description  HTTP 400 status_code 10008: order does not exist or belongs to another api key.
+// @Description  HTTP 400 status_code 10009: neither trade_id nor order_id, or the two ids do not refer to the same order.
+// @Description  HTTP 401 status_code 401: signature or pid check failed.
+// @Tags         Payment
+// @Accept       json
+// @Accept       x-www-form-urlencoded
+// @Produce      json
+// @Param        request body request.CloseOrderRequest false "Close payload (JSON). pid and signature are required by the signature middleware."
+// @Success      200 {object} response.ApiResponse{data=response.CloseOrderResponse} "status_code 200 closed, or status_code 10047 already closed or expired"
+// @Failure      400 {object} response.ApiResponse "status_code 10048 already paid, 10008 not found or another api key, 10009 bad params"
+// @Failure      401 {object} response.ApiResponse "status_code 401 signature"
+// @Router       /payments/gmpay/v1/order/close [post]
+func (c *BaseCommController) CloseOrder(ctx echo.Context) error {
+	req := new(request.CloseOrderRequest)
+	if err := ctx.Bind(req); err != nil {
+		return c.FailJson(ctx, constant.ParamsMarshalErr)
+	}
+	resp, err := service.CloseMerchantOrder(req, apiKeyFromContext(ctx))
+	if err != nil {
+		return c.FailJson(ctx, err)
+	}
+	statusCode := http.StatusOK
+	message := "success"
+	if resp.Result == response.CloseResultAlreadyClosed {
+		statusCode = constant.OrderAlreadyClosedCode
+		message = constant.Errno[constant.OrderAlreadyClosedCode]
+	}
+	return ctx.JSON(http.StatusOK, apphttp.Response{
+		StatusCode: statusCode,
+		Message:    message,
+		Data:       resp,
+		RequestID:  ctx.Request().Header.Get(echo.HeaderXRequestID),
+	})
 }
 
 // SwitchNetwork 切换支付网络，补全占位父单或创建/返回子订单

@@ -21,6 +21,15 @@ type CreateTransactionRequest struct {
 	EpayType    string `json:"-" form:"-"`
 }
 
+// CloseOrderRequest closes a merchant order. trade_id is the Epusdt trade id.
+// order_id is the merchant order id and is accepted when trade_id is omitted.
+// At least one of the two is required. Signature and pid are verified by
+// CheckApiSign before this struct is bound.
+type CloseOrderRequest struct {
+	TradeId string `json:"trade_id" form:"trade_id" example:"3nQ9pL2xV7sK1mR8cT4yB_aZ"`
+	OrderId string `json:"order_id" form:"order_id" example:"ORD20260416001"`
+}
+
 func (r CreateTransactionRequest) Translates() map[string]string {
 	return validate.MS{
 		"OrderId":   "订单号",

@@ -107,7 +107,6 @@ func TestTronScannerStopsOnHistoricalBlockFetchError(t *testing.T) {
 	ResetTronScanStateForTest()
 	t.Cleanup(ResetTronScanStateForTest)
 	seedWaitingTronOrder(t, "hist-fail-1", time.Now().Add(-time.Minute))
-	armTronTradeForTest("hist-fail-1")
 
 	scanner := NewScanner()
 	scanner.useRpcNode(node)
@@ -184,7 +183,6 @@ func TestTronProcessingProgressAdvancesOnlyAfterSuccessfulProcess(t *testing.T) 
 	}
 
 	seedWaitingTronOrder(t, "progress-1", time.Now().Add(-time.Minute))
-	armTronTradeForTest("progress-1")
 
 	before := time.Now()
 	scanner.poll()
@@ -192,7 +190,7 @@ func TestTronProcessingProgressAdvancesOnlyAfterSuccessfulProcess(t *testing.T) 
 		t.Fatalf("lastBlock after processing = %d, want 5", scanner.lastBlock)
 	}
 	if !scanner.scanning {
-		t.Fatal("scanner is not scanning after armed poll")
+		t.Fatal("scanner is not scanning after pending order poll")
 	}
 	processed := data.SnapshotRpcRuntimeStats()[mdb.NetworkTron]
 	if processed.LastProcessedBlock != 5 {
@@ -348,11 +346,26 @@ func TestTronPollIdleDoesNotCallRPC(t *testing.T) {
 		t.Fatalf("Init() RPC calls = %d, want 0", rpcCalls)
 	}
 
-	// Unarmed first-seen trade must not start scanning.
-	NoteTronCheckoutHeartbeat("idle-1", mdb.NetworkTron, mdb.StatusWaitPay)
+	paid := seedWaitingTronOrder(t, "idle-paid", time.Now())
+	if err := dao.Mdb.Model(paid).Update("status", mdb.StatusPaySuccess).Error; err != nil {
+		t.Fatalf("mark paid: %v", err)
+	}
+	expired := seedWaitingTronOrder(t, "idle-expired", time.Now())
+	if err := dao.Mdb.Model(expired).Update("status", mdb.StatusExpired).Error; err != nil {
+		t.Fatalf("mark expired: %v", err)
+	}
+	closed := seedWaitingTronOrder(t, "idle-closed", time.Now())
+	if err := dao.Mdb.Model(closed).Update("status", mdb.StatusClosed).Error; err != nil {
+		t.Fatalf("mark closed: %v", err)
+	}
+	otherNet := seedWaitingTronOrder(t, "idle-bsc", time.Now())
+	if err := dao.Mdb.Model(otherNet).Update("network", mdb.NetworkBsc).Error; err != nil {
+		t.Fatalf("mark bsc: %v", err)
+	}
+
 	scanner.poll()
 	if rpcCalls != 0 {
-		t.Fatalf("poll() RPC calls with unarmed trade = %d, want 0", rpcCalls)
+		t.Fatalf("poll() RPC calls without a pending TRON order = %d, want 0", rpcCalls)
 	}
 	if scanner.scanning || scanner.lastBlock != 0 {
 		t.Fatalf("idle poll started scanning: lastBlock=%d scanning=%v", scanner.lastBlock, scanner.scanning)
@@ -363,7 +376,7 @@ func TestTronPollIdleDoesNotCallRPC(t *testing.T) {
 	}
 }
 
-func TestTronPollResumesFromCreatedAt(t *testing.T) {
+func TestTronPollStartsFromPendingOrderWithoutCheckStatus(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	ResetTronScanStateForTest()
@@ -418,7 +431,6 @@ func TestTronPollResumesFromCreatedAt(t *testing.T) {
 	}
 
 	seedWaitingTronOrder(t, "resume-1", createdAt)
-	armTronTradeForTest("resume-1")
 
 	scanner := NewScanner()
 	if err := scanner.Init(); err != nil {
@@ -439,7 +451,7 @@ func TestTronPollResumesFromCreatedAt(t *testing.T) {
 	}
 }
 
-func TestTronPollStopsAndDropsMarkAfterOrderEnds(t *testing.T) {
+func TestTronPollStopsWhenNoPendingOrders(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
 	ResetTronScanStateForTest()
@@ -469,7 +481,6 @@ func TestTronPollStopsAndDropsMarkAfterOrderEnds(t *testing.T) {
 	}
 
 	order := seedWaitingTronOrder(t, "end-1", time.Now().Add(-time.Minute))
-	armTronTradeForTest(order.TradeId)
 
 	scanner := NewScanner()
 	if err := scanner.Init(); err != nil {
@@ -477,10 +488,10 @@ func TestTronPollStopsAndDropsMarkAfterOrderEnds(t *testing.T) {
 	}
 	scanner.poll()
 	if rpcCalls == 0 {
-		t.Fatal("armed poll made no RPC calls")
+		t.Fatal("pending poll made no RPC calls")
 	}
 	if !scanner.scanning {
-		t.Fatal("scanner is not scanning after armed poll")
+		t.Fatal("scanner is not scanning after pending order poll")
 	}
 
 	if err := dao.Mdb.Model(order).Update("status", mdb.StatusExpired).Error; err != nil {
@@ -493,8 +504,5 @@ func TestTronPollStopsAndDropsMarkAfterOrderEnds(t *testing.T) {
 	}
 	if scanner.scanning || scanner.lastBlock != 0 {
 		t.Fatalf("scanner did not return to idle: lastBlock=%d scanning=%v", scanner.lastBlock, scanner.scanning)
-	}
-	if tronTradeWatchedForTest(order.TradeId) {
-		t.Fatal("expired trade mark was not removed")
 	}
 }

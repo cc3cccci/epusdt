@@ -1,79 +1,23 @@
 package task
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/GMWalletApp/epusdt/config"
 	"github.com/GMWalletApp/epusdt/internal/testutil"
 	"github.com/GMWalletApp/epusdt/model/dao"
+	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
+	"github.com/GMWalletApp/epusdt/model/request"
+	"github.com/GMWalletApp/epusdt/model/response"
+	"github.com/GMWalletApp/epusdt/model/service"
+	"github.com/GMWalletApp/epusdt/util/constant"
 	"github.com/dromara/carbon/v2"
 )
-
-func TestNoteTronCheckoutHeartbeatFirstQueryDoesNotArm(t *testing.T) {
-	ResetTronScanStateForTest()
-	t.Cleanup(ResetTronScanStateForTest)
-
-	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
-	tronScanNow = func() time.Time { return now }
-
-	NoteTronCheckoutHeartbeat("trade-1", mdb.NetworkTron, mdb.StatusWaitPay)
-	if !tronTradeWatchedForTest("trade-1") {
-		t.Fatal("first query did not record trade")
-	}
-	if tronTradeArmedForTest("trade-1") {
-		t.Fatal("first query armed the trade")
-	}
-}
-
-func TestNoteTronCheckoutHeartbeatArmsAfterFiveSeconds(t *testing.T) {
-	ResetTronScanStateForTest()
-	t.Cleanup(ResetTronScanStateForTest)
-
-	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
-	tronScanNow = func() time.Time { return now }
-
-	NoteTronCheckoutHeartbeat("trade-1", mdb.NetworkTron, mdb.StatusWaitPay)
-
-	now = now.Add(tronScanArmAfter - time.Nanosecond)
-	NoteTronCheckoutHeartbeat("trade-1", mdb.NetworkTron, mdb.StatusWaitPay)
-	if tronTradeArmedForTest("trade-1") {
-		t.Fatal("armed before 5 seconds")
-	}
-
-	now = now.Add(time.Nanosecond)
-	NoteTronCheckoutHeartbeat("trade-1", mdb.NetworkTron, mdb.StatusWaitPay)
-	if !tronTradeArmedForTest("trade-1") {
-		t.Fatal("not armed at exactly 5 seconds")
-	}
-}
-
-func TestNoteTronCheckoutHeartbeatIgnoresNonTronAndNonWaiting(t *testing.T) {
-	ResetTronScanStateForTest()
-	t.Cleanup(ResetTronScanStateForTest)
-
-	now := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
-	tronScanNow = func() time.Time { return now }
-
-	NoteTronCheckoutHeartbeat("bsc-1", mdb.NetworkBsc, mdb.StatusWaitPay)
-	NoteTronCheckoutHeartbeat("arb-1", mdb.NetworkArbitrum, mdb.StatusWaitPay)
-	NoteTronCheckoutHeartbeat("paid-1", mdb.NetworkTron, mdb.StatusPaySuccess)
-	NoteTronCheckoutHeartbeat("exp-1", mdb.NetworkTron, mdb.StatusExpired)
-	NoteTronCheckoutHeartbeat("sel-1", mdb.NetworkTron, mdb.StatusWaitSelect)
-
-	now = now.Add(tronScanArmAfter)
-	NoteTronCheckoutHeartbeat("bsc-1", mdb.NetworkBsc, mdb.StatusWaitPay)
-	NoteTronCheckoutHeartbeat("arb-1", mdb.NetworkArbitrum, mdb.StatusWaitPay)
-	NoteTronCheckoutHeartbeat("paid-1", mdb.NetworkTron, mdb.StatusPaySuccess)
-	NoteTronCheckoutHeartbeat("exp-1", mdb.NetworkTron, mdb.StatusExpired)
-	NoteTronCheckoutHeartbeat("sel-1", mdb.NetworkTron, mdb.StatusWaitSelect)
-
-	for _, id := range []string{"bsc-1", "arb-1", "paid-1", "exp-1", "sel-1"} {
-		if tronTradeWatchedForTest(id) || tronTradeArmedForTest(id) {
-			t.Fatalf("non-TRON or non-waiting trade %s was recorded", id)
-		}
-	}
-}
 
 func TestTronResumeStartBlock(t *testing.T) {
 	now := time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC)
@@ -131,32 +75,172 @@ func TestTronResumeStartBlock(t *testing.T) {
 	}
 }
 
-func TestSyncArmedWaitingTronOrdersRemovesFinishedMarks(t *testing.T) {
+func TestListPendingTronOrdersReturnsOnlyWaiting(t *testing.T) {
 	cleanup := testutil.SetupTestDatabases(t)
 	defer cleanup()
-	ResetTronScanStateForTest()
-	t.Cleanup(ResetTronScanStateForTest)
 
 	waiting := seedWaitingTronOrder(t, "wait-1", time.Now().Add(-time.Minute))
 	paid := seedWaitingTronOrder(t, "paid-1", time.Now().Add(-time.Minute))
 	if err := dao.Mdb.Model(paid).Update("status", mdb.StatusPaySuccess).Error; err != nil {
 		t.Fatalf("mark paid: %v", err)
 	}
-	armTronTradeForTest(waiting.TradeId)
-	armTronTradeForTest(paid.TradeId)
+	closed := seedWaitingTronOrder(t, "closed-1", time.Now().Add(-time.Minute))
+	if err := dao.Mdb.Model(closed).Update("status", mdb.StatusClosed).Error; err != nil {
+		t.Fatalf("mark closed: %v", err)
+	}
 
-	orders, err := syncArmedWaitingTronOrders()
+	orders, err := listPendingTronOrders()
 	if err != nil {
-		t.Fatalf("syncArmedWaitingTronOrders(): %v", err)
+		t.Fatalf("listPendingTronOrders(): %v", err)
 	}
 	if len(orders) != 1 || orders[0].TradeId != waiting.TradeId {
-		t.Fatalf("armed waiting = %+v, want only %s", orders, waiting.TradeId)
+		t.Fatalf("pending = %+v, want only %s", orders, waiting.TradeId)
 	}
-	if !tronTradeArmedForTest(waiting.TradeId) {
-		t.Fatal("waiting trade mark was removed")
+}
+
+func TestCloseOrderReleasesLockAndStopsScan(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+	ResetTronScanStateForTest()
+	t.Cleanup(ResetTronScanStateForTest)
+	data.ResetRpcRuntimeStatsForTest()
+	t.Cleanup(data.ResetRpcRuntimeStatsForTest)
+
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	tronScanNow = func() time.Time { return now }
+
+	rpcCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcCalls++
+		w.Header().Set("Content-Type", "application/json")
+		writeTronBlock(w, 1)
+	}))
+	defer server.Close()
+
+	node := &mdb.RpcNode{
+		Network: mdb.NetworkTron,
+		Url:     server.URL,
+		Type:    mdb.RpcNodeTypeHttp,
+		Weight:  1,
+		Enabled: true,
+		Purpose: mdb.RpcNodePurposeGeneral,
+		Status:  mdb.RpcNodeStatusOk,
 	}
-	if tronTradeWatchedForTest(paid.TradeId) {
-		t.Fatal("paid trade mark was not removed")
+	if err := dao.Mdb.Create(node).Error; err != nil {
+		t.Fatalf("seed rpc_node: %v", err)
+	}
+	key := &mdb.ApiKey{
+		Name:      "close-scan",
+		Pid:       "close-scan-pid",
+		SecretKey: "close-scan-secret",
+		Status:    mdb.ApiKeyStatusEnable,
+	}
+	if err := dao.Mdb.Create(key).Error; err != nil {
+		t.Fatalf("seed api key: %v", err)
+	}
+
+	order := seedWaitingTronOrder(t, "close-scan-1", now)
+	if err := dao.Mdb.Model(order).Update("api_key_id", key.ID).Error; err != nil {
+		t.Fatalf("set api key: %v", err)
+	}
+	if err := data.LockTransaction(mdb.NetworkTron, order.ReceiveAddress, order.Token, order.TradeId, order.ActualAmount, config.GetOrderExpirationTimeDuration()); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	scanner := NewScanner()
+	if err := scanner.Init(); err != nil {
+		t.Fatalf("Init(): %v", err)
+	}
+	scanner.poll()
+	if rpcCalls == 0 || !scanner.scanning {
+		t.Fatalf("pending order did not start scan: calls=%d scanning=%v", rpcCalls, scanner.scanning)
+	}
+
+	resp, err := service.CloseMerchantOrder(&request.CloseOrderRequest{TradeId: order.TradeId}, key)
+	if err != nil {
+		t.Fatalf("CloseMerchantOrder(): %v", err)
+	}
+	if resp.Result != response.CloseResultClosed || resp.Status != mdb.StatusClosed {
+		t.Fatalf("close response = %+v", resp)
+	}
+	lockTradeID, err := data.GetTradeIdByWalletAddressAndAmountAndToken(mdb.NetworkTron, order.ReceiveAddress, order.Token, order.ActualAmount)
+	if err != nil {
+		t.Fatalf("lock lookup: %v", err)
+	}
+	if lockTradeID != "" {
+		t.Fatalf("lock still held by %s", lockTradeID)
+	}
+
+	before := rpcCalls
+	scanner.poll()
+	if rpcCalls != before {
+		t.Fatalf("poll after close made %d more RPC calls", rpcCalls-before)
+	}
+	if scanner.scanning || scanner.lastBlock != 0 {
+		t.Fatalf("scanner did not stop: lastBlock=%d scanning=%v", scanner.lastBlock, scanner.scanning)
+	}
+
+	err = service.OrderProcessing(&request.OrderProcessingRequest{
+		ReceiveAddress:     order.ReceiveAddress,
+		Token:              order.Token,
+		Network:            order.Network,
+		TradeId:            order.TradeId,
+		Amount:             order.ActualAmount,
+		BlockTransactionId: "tx-after-close",
+	})
+	if !errors.Is(err, constant.OrderStatusConflict) {
+		t.Fatalf("OrderProcessing(closed) = %v, want status conflict", err)
+	}
+	reloaded, err := data.GetOrderInfoByTradeId(order.TradeId)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.Status != mdb.StatusClosed || reloaded.BlockTransactionId != "" {
+		t.Fatalf("closed order changed after payment attempt: %+v", reloaded)
+	}
+}
+
+func TestPaidOrderCannotBeClosed(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	key := &mdb.ApiKey{
+		Name:      "paid-close",
+		Pid:       "paid-close-pid",
+		SecretKey: "paid-close-secret",
+		Status:    mdb.ApiKeyStatusEnable,
+	}
+	if err := dao.Mdb.Create(key).Error; err != nil {
+		t.Fatalf("seed api key: %v", err)
+	}
+	order := seedWaitingTronOrder(t, "paid-close-1", time.Now())
+	if err := dao.Mdb.Model(order).Updates(map[string]interface{}{
+		"api_key_id": key.ID,
+		"status":     mdb.StatusPaySuccess,
+	}).Error; err != nil {
+		t.Fatalf("mark paid: %v", err)
+	}
+	if err := data.LockTransaction(mdb.NetworkTron, order.ReceiveAddress, order.Token, order.TradeId, order.ActualAmount, config.GetOrderExpirationTimeDuration()); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	_, err := service.CloseMerchantOrder(&request.CloseOrderRequest{TradeId: order.TradeId}, key)
+	if !errors.Is(err, constant.OrderAlreadyPaid) {
+		t.Fatalf("CloseMerchantOrder(paid) = %v, want already paid", err)
+	}
+	reloaded, err := data.GetOrderInfoByTradeId(order.TradeId)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.Status != mdb.StatusPaySuccess {
+		t.Fatalf("status = %d, want paid", reloaded.Status)
+	}
+	lockTradeID, err := data.GetTradeIdByWalletAddressAndAmountAndToken(mdb.NetworkTron, order.ReceiveAddress, order.Token, order.ActualAmount)
+	if err != nil {
+		t.Fatalf("lock lookup: %v", err)
+	}
+	if lockTradeID != order.TradeId {
+		t.Fatalf("lock trade_id = %q, want %s", lockTradeID, order.TradeId)
 	}
 }
 

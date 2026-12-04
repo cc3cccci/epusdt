@@ -1634,3 +1634,47 @@ func TestOrderProcessingSubOrderExpiresSiblingsAndReleasesLocks(t *testing.T) {
 		t.Fatalf("eth sub-order runtime lock still held: trade_id=%s", ethLock)
 	}
 }
+
+func TestClosedOrderCannotBePaidThroughExpiredWindow(t *testing.T) {
+	cleanup := testutil.SetupTestDatabases(t)
+	defer cleanup()
+
+	order := &mdb.Orders{
+		TradeId:        "closed-window-1",
+		OrderId:        "closed-window-1",
+		Amount:         1,
+		ActualAmount:   1,
+		Token:          "USDT",
+		Network:        mdb.NetworkTron,
+		Status:         mdb.StatusClosed,
+		ReceiveAddress: "TClosedWindow001",
+	}
+	if err := dao.Mdb.Create(order).Error; err != nil {
+		t.Fatalf("seed closed order: %v", err)
+	}
+
+	req := &request.OrderProcessingRequest{
+		ReceiveAddress:     order.ReceiveAddress,
+		Token:              order.Token,
+		Network:            order.Network,
+		TradeId:            order.TradeId,
+		Amount:             order.ActualAmount,
+		BlockTransactionId: "tx-closed-window",
+	}
+	err := orderProcessingWithAllowedStatuses(req, []int{mdb.StatusWaitPay, mdb.StatusExpired})
+	if err != constant.OrderStatusConflict {
+		t.Fatalf("expired-window payment = %v, want status conflict", err)
+	}
+	err = OrderProcessing(req)
+	if err != constant.OrderStatusConflict {
+		t.Fatalf("OrderProcessing(closed) = %v, want status conflict", err)
+	}
+
+	reloaded, err := data.GetOrderInfoByTradeId(order.TradeId)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.Status != mdb.StatusClosed || reloaded.BlockTransactionId != "" {
+		t.Fatalf("closed order changed: status=%d tx=%q", reloaded.Status, reloaded.BlockTransactionId)
+	}
+}

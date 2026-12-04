@@ -239,6 +239,105 @@ func CreateTransaction(req *request.CreateTransactionRequest, apiKey *mdb.ApiKey
 	return buildCreateTransactionResponse(order), nil
 }
 
+// CloseMerchantOrder closes a pending order owned by apiKey.
+// Waiting orders (status 1 or 4) become status 5 and their amount lock is
+// released. An already expired or closed order is left unchanged and reported
+// as already closed. A paid order is rejected and left unchanged.
+func CloseMerchantOrder(req *request.CloseOrderRequest, apiKey *mdb.ApiKey) (*response.CloseOrderResponse, error) {
+	if apiKey == nil || apiKey.ID == 0 {
+		return nil, constant.SignatureErr
+	}
+	tradeID := strings.TrimSpace(req.TradeId)
+	orderID := strings.TrimSpace(req.OrderId)
+	if tradeID == "" && orderID == "" {
+		return nil, constant.ParamsMarshalErr
+	}
+
+	var (
+		order *mdb.Orders
+		err   error
+	)
+	if tradeID != "" {
+		order, err = data.GetOrderInfoByTradeId(tradeID)
+	} else {
+		order, err = data.GetOrderInfoByOrderId(orderID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if order == nil || order.ID == 0 || order.ApiKeyID != apiKey.ID {
+		return nil, constant.OrderNotExists
+	}
+	if orderID != "" && order.OrderId != orderID {
+		return nil, constant.ParamsMarshalErr
+	}
+	return closeOwnedOrder(order)
+}
+
+func closeOwnedOrder(order *mdb.Orders) (*response.CloseOrderResponse, error) {
+	switch order.Status {
+	case mdb.StatusPaySuccess:
+		return nil, constant.OrderAlreadyPaid
+	case mdb.StatusExpired, mdb.StatusClosed:
+		if err := data.UnLockTransactionByTradeId(order.TradeId); err != nil {
+			return nil, err
+		}
+		return &response.CloseOrderResponse{
+			TradeId: order.TradeId,
+			OrderId: order.OrderId,
+			Status:  order.Status,
+			Result:  response.CloseResultAlreadyClosed,
+		}, nil
+	case mdb.StatusWaitPay, mdb.StatusWaitSelect:
+	default:
+		return nil, constant.OrderNotWaitPay
+	}
+
+	result := dao.Mdb.Model(&mdb.Orders{}).
+		Where("trade_id = ?", order.TradeId).
+		Where("status IN ?", []int{mdb.StatusWaitPay, mdb.StatusWaitSelect}).
+		Update("status", mdb.StatusClosed)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		current, err := data.GetOrderInfoByTradeId(order.TradeId)
+		if err != nil {
+			return nil, err
+		}
+		if current == nil || current.ID == 0 {
+			return nil, constant.OrderNotExists
+		}
+		switch current.Status {
+		case mdb.StatusPaySuccess:
+			return nil, constant.OrderAlreadyPaid
+		case mdb.StatusExpired, mdb.StatusClosed:
+			if err = data.UnLockTransactionByTradeId(current.TradeId); err != nil {
+				return nil, err
+			}
+			return &response.CloseOrderResponse{
+				TradeId: current.TradeId,
+				OrderId: current.OrderId,
+				Status:  current.Status,
+				Result:  response.CloseResultAlreadyClosed,
+			}, nil
+		default:
+			return nil, constant.OrderStatusConflict
+		}
+	}
+
+	log.Sugar.Infof("[order] close via API trade_id=%s order_id=%s", order.TradeId, order.OrderId)
+	if err := data.UnLockTransactionByTradeId(order.TradeId); err != nil {
+		return nil, err
+	}
+	return &response.CloseOrderResponse{
+		TradeId: order.TradeId,
+		OrderId: order.OrderId,
+		Status:  mdb.StatusClosed,
+		Result:  response.CloseResultClosed,
+	}, nil
+}
+
 // OrderProcessing marks an order as paid and releases its sqlite reservation.
 func OrderProcessing(req *request.OrderProcessingRequest) error {
 	return orderProcessing(req, orderProcessingOptions{
